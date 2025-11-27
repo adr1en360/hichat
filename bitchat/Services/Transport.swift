@@ -9,6 +9,7 @@ struct TransportPeerSnapshot: Equatable, Hashable {
     let isConnected: Bool
     let noisePublicKey: Data?
     let lastSeen: Date
+    var transportType: BitchatPeer.TransportType = .bluetooth
 }
 
 protocol Transport: AnyObject {

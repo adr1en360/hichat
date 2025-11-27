@@ -19,14 +19,28 @@ struct BitchatPeer: Equatable {
     // Connection state
     enum ConnectionState {
         case bluetoothConnected
+        case wifiConnected
+        case hybridConnected
         case meshReachable      // Seen via mesh recently, not directly connected
         case nostrAvailable     // Mutual favorite, reachable via Nostr
         case offline            // Not connected via any transport
     }
     
+    var transportType: TransportType = .bluetooth
+
+    enum TransportType {
+        case bluetooth
+        case wifi
+        case hybrid
+    }
+
     var connectionState: ConnectionState {
         if isConnected {
-            return .bluetoothConnected
+            switch transportType {
+            case .bluetooth: return .bluetoothConnected
+            case .wifi: return .wifiConnected
+            case .hybrid: return .hybridConnected
+            }
         } else if isReachable {
             return .meshReachable
         } else if favoriteStatus?.isMutual == true {
@@ -57,14 +71,18 @@ struct BitchatPeer: Equatable {
     var statusIcon: String {
         switch connectionState {
         case .bluetoothConnected:
-            return "📻" // Radio icon for mesh connection
+            return "bluetooth" // SF Symbol
+        case .wifiConnected:
+            return "wifi" // SF Symbol
+        case .hybridConnected:
+            return "personalhotspot" // SF Symbol representing link/hybrid
         case .meshReachable:
-            return "📡" // Antenna for mesh reachable
+            return "antenna.radiowaves.left.and.right" // SF Symbol
         case .nostrAvailable:
-            return "🌐" // Purple globe for Nostr
+            return "globe" // Purple globe for Nostr
         case .offline:
             if theyFavoritedUs && !isFavorite {
-                return "🌙" // Crescent moon - they favorited us but we didn't reciprocate
+                return "moon.fill" // SF Symbol
             } else {
                 return ""
             }
@@ -78,7 +96,8 @@ struct BitchatPeer: Equatable {
         nickname: String,
         lastSeen: Date = Date(),
         isConnected: Bool = false,
-        isReachable: Bool = false
+        isReachable: Bool = false,
+        transportType: TransportType = .bluetooth
     ) {
         self.peerID = peerID
         self.noisePublicKey = noisePublicKey
@@ -86,6 +105,7 @@ struct BitchatPeer: Equatable {
         self.lastSeen = lastSeen
         self.isConnected = isConnected
         self.isReachable = isReachable
+        self.transportType = transportType
         
         // Load favorite status - will be set later by the manager
         self.favoriteStatus = nil

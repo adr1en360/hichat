@@ -16,10 +16,18 @@ struct AppInfoView: View {
         colorScheme == .dark ? Color.green.opacity(0.8) : Color(red: 0, green: 0.5, blue: 0).opacity(0.8)
     }
     
+    @EnvironmentObject var viewModel: ChatViewModel
+
     // MARK: - Constants
     private enum Strings {
         static let appName: LocalizedStringKey = "app_info.app_name"
         static let tagline: LocalizedStringKey = "app_info.tagline"
+
+        enum Settings {
+            static let title: LocalizedStringKey = "app_info.settings.title"
+            static let wifi = "app_info.settings.wifi"
+            static let bluetooth = "app_info.settings.bluetooth"
+        }
 
         enum Features {
             static let title: LocalizedStringKey = "app_info.features.title"
@@ -164,6 +172,32 @@ struct AppInfoView: View {
                 .font(.bitchatSystem(size: 14, design: .monospaced))
                 .foregroundColor(textColor)
             }
+
+            // Transport Settings
+            VStack(alignment: .leading, spacing: 16) {
+                SectionHeader(Strings.Settings.title)
+
+                Toggle(isOn: $viewModel.wifiEnabled) {
+                    HStack {
+                        Image(systemName: "wifi")
+                            .frame(width: 24)
+                        Text(Strings.Settings.wifi)
+                            .font(.bitchatSystem(size: 14, design: .monospaced))
+                    }
+                }
+                .toggleStyle(SwitchToggleStyle(tint: textColor))
+
+                Toggle(isOn: $viewModel.bluetoothEnabled) {
+                    HStack {
+                        Image(systemName: "bluetooth")
+                            .frame(width: 24)
+                        Text(Strings.Settings.bluetooth)
+                            .font(.bitchatSystem(size: 14, design: .monospaced))
+                    }
+                }
+                .toggleStyle(SwitchToggleStyle(tint: textColor))
+            }
+            .padding(.horizontal, 4)
 
             // Features
             VStack(alignment: .leading, spacing: 16) {

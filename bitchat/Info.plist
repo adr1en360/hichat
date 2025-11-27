@@ -43,6 +43,12 @@
 	<string>bitchat uses the microphone to record voice notes that relay across the mesh.</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
 	<string>bitchat uses your approximate location to compute local geohash channels for optional public chats. Exact GPS is never shared.</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>bitchat uses the local network to discover and connect with peers on the same Wi-Fi.</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_bitchat._tcp</string>
+	</array>
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>bluetooth-central</string>
