@@ -75,7 +75,7 @@ final class BLEService: NSObject {
         formatter.dateFormat = "yyyyMMdd_HHmmss"
         return formatter
     }()
-    private let meshTopology = MeshTopologyTracker()
+    private weak var meshTopology: MeshTopologyTracker?
     
     // 5. Fragment Reassembly (necessary for messages > MTU)
     private struct FragmentKey: Hashable { let sender: UInt64; let id: UInt64 }
@@ -107,7 +107,8 @@ final class BLEService: NSObject {
     
     // MARK: - Identity
     
-    private var noiseService: NoiseEncryptionService
+    // Internal for HybridTransport to create announces
+    var noiseService: NoiseEncryptionService
     private let identityManager: SecureIdentityStateManagerProtocol
     private let keychain: KeychainManagerProtocol
     private let idBridge: NostrIdentityBridge
@@ -246,10 +247,12 @@ final class BLEService: NSObject {
     init(
         keychain: KeychainManagerProtocol,
         idBridge: NostrIdentityBridge,
-        identityManager: SecureIdentityStateManagerProtocol
+        identityManager: SecureIdentityStateManagerProtocol,
+        topologyTracker: MeshTopologyTracker
     ) {
         self.keychain = keychain
         self.idBridge = idBridge
+        self.meshTopology = topologyTracker
         noiseService = NoiseEncryptionService(keychain: keychain)
         self.identityManager = identityManager
         super.init()
@@ -381,6 +384,99 @@ final class BLEService: NSObject {
         startServices()
     }
     
+    // Helper to construct a public message packet
+    func constructPublicPacket(content: String, timestamp: Date = Date()) -> BitchatPacket? {
+        let sendTimestampMs = UInt64(timestamp.timeIntervalSince1970 * 1000)
+        let basePacket = BitchatPacket(
+            type: MessageType.message.rawValue,
+            senderID: Data(hexString: myPeerID.id) ?? Data(),
+            recipientID: nil,
+            timestamp: sendTimestampMs,
+            payload: Data(content.utf8),
+            signature: nil,
+            ttl: messageTTL
+        )
+        return noiseService.signPacket(basePacket)
+    }
+
+    // Helper to construct a private message packet
+    func constructPrivatePacket(content: String, to recipientID: PeerID, messageID: String, timestamp: Date = Date()) -> BitchatPacket? {
+        // Create TLV-encoded private message
+        let privateMessage = PrivateMessagePacket(messageID: messageID, content: content)
+        guard let tlvData = privateMessage.encode() else {
+            SecureLogger.error("Failed to encode private message with TLV")
+            return nil
+        }
+
+        // Create message payload with TLV: [type byte] + [TLV data]
+        var messagePayload = Data([NoisePayloadType.privateMessage.rawValue])
+        messagePayload.append(tlvData)
+
+        guard let encrypted = try? noiseService.encrypt(messagePayload, for: recipientID) else {
+            SecureLogger.error("Failed to encrypt message for \(recipientID)")
+            return nil
+        }
+
+        // Convert recipientID to Data
+        guard let recipientData = Data(hexString: recipientID.id) else { return nil }
+
+        var packet = BitchatPacket(
+            type: MessageType.noiseEncrypted.rawValue,
+            senderID: myPeerIDData,
+            recipientID: recipientData,
+            timestamp: UInt64(timestamp.timeIntervalSince1970 * 1000),
+            payload: encrypted,
+            signature: nil,
+            ttl: messageTTL
+        )
+        // applyRouteIfAvailable(&packet, to: recipientID) // Can't easily apply route in construct phase without mutation
+        return packet
+    }
+
+    // Public method to broadcast a pre-constructed packet
+    func broadcastPacket(_ packet: BitchatPacket) {
+        // Mark deduplication if it's our own message
+        if PeerID(hexData: packet.senderID) == myPeerID {
+            let senderHex = packet.senderID.hexEncodedString()
+            let dedupID = "\(senderHex)-\(packet.timestamp)-\(packet.type)"
+            messageDeduplicator.markProcessed(dedupID)
+            // Note: selfBroadcastMessageIDs tracking is tricky here if we don't have the original messageID string
+            // Caller needs to handle that or we assume packet timestamps are unique enough for now
+        }
+
+        // Apply routing logic if it's a directed packet and wasn't routed yet
+        var packetToSend = packet
+        if let rid = packet.recipientID, let peerID = PeerID(hexData: rid), packet.route == nil {
+             applyRouteIfAvailable(&packetToSend, to: peerID)
+        }
+
+        // Send
+        _broadcastPacket(packetToSend)
+
+        // Sync
+        if packet.type == MessageType.message.rawValue { // Public message
+             gossipSyncManager?.onPublicPacketSeen(packet)
+        }
+    }
+
+    // Internal implementation renaming
+    private func _broadcastPacket(_ packet: BitchatPacket, transferId: String? = nil) {
+        let padForBLE = padPolicy(for: packet.type)
+        if packet.type == MessageType.fileTransfer.rawValue {
+            sendFragmentedPacket(packet, pad: padForBLE, maxChunk: nil, directedOnlyPeer: nil, transferId: transferId)
+            return
+        }
+        guard let data = packet.toBinaryData(padding: padForBLE) else {
+            SecureLogger.error("❌ Failed to convert packet to binary data", category: .session)
+            return
+        }
+        if packet.type == MessageType.noiseEncrypted.rawValue {
+            sendEncrypted(packet, data: data, pad: padForBLE)
+            return
+        }
+        sendGenericBroadcast(packet, data: data, pad: padForBLE)
+    }
+
     // Ensure this runs on message queue to avoid main thread blocking
     func sendMessage(_ content: String, mentions: [String] = [], to recipientID: PeerID? = nil, messageID: String? = nil, timestamp: Date? = nil) {
         // Call directly if already on messageQueue, otherwise dispatch
@@ -402,33 +498,16 @@ final class BLEService: NSObject {
         }
         
         // Public broadcast
-        // Create packet with explicit fields so we can sign it
-        let sendDate = timestamp ?? Date()
-        let sendTimestampMs = UInt64(sendDate.timeIntervalSince1970 * 1000)
-        let basePacket = BitchatPacket(
-            type: MessageType.message.rawValue,
-            senderID: Data(hexString: myPeerID.id) ?? Data(),
-            recipientID: nil,
-            timestamp: sendTimestampMs,
-            payload: Data(content.utf8),
-            signature: nil,
-            ttl: messageTTL
-        )
-        guard let signedPacket = noiseService.signPacket(basePacket) else {
-            SecureLogger.error("❌ Failed to sign public message", category: .security)
-            return
+        guard let packet = constructPublicPacket(content: content, timestamp: timestamp ?? Date()) else { return }
+
+        // Track ID for dedup resolution
+        if let messageID = messageID {
+            let senderHex = packet.senderID.hexEncodedString()
+            let dedupID = "\(senderHex)-\(packet.timestamp)-\(packet.type)"
+            selfBroadcastMessageIDs[dedupID] = (id: messageID, timestamp: timestamp ?? Date())
         }
-        // Pre-mark our own broadcast as processed to avoid handling relayed self copy
-        let senderHex = signedPacket.senderID.hexEncodedString()
-        let dedupID = "\(senderHex)-\(signedPacket.timestamp)-\(signedPacket.type)"
-        messageDeduplicator.markProcessed(dedupID)
-        if let messageID {
-            selfBroadcastMessageIDs[dedupID] = (id: messageID, timestamp: sendDate)
-        }
-        // Call synchronously since we're already on background queue
-        broadcastPacket(signedPacket)
-        // Track our own broadcast for sync
-        gossipSyncManager?.onPublicPacketSeen(signedPacket)
+
+        broadcastPacket(packet)
     }
     
     // MARK: - Transport Protocol Conformance
@@ -458,7 +537,8 @@ final class BLEService: NSObject {
                     nickname: resolvedNames[info.peerID] ?? info.nickname,
                     isConnected: info.isConnected,
                     noisePublicKey: info.noisePublicKey,
-                    lastSeen: info.lastSeen
+                    lastSeen: info.lastSeen,
+                    transportType: .bluetooth
                 )
             }
         }
@@ -573,7 +653,7 @@ final class BLEService: NSObject {
         peerToPeripheralUUID.removeAll()
         subscribedCentrals.removeAll()
         centralToPeerID.removeAll()
-        meshTopology.reset()
+        // Do NOT reset shared topology here; HybridTransport handles that
     }
     
     // MARK: Connectivity and peers
@@ -639,6 +719,37 @@ final class BLEService: NSObject {
     
     func getNoiseService() -> NoiseEncryptionService {
         return noiseService
+    }
+
+    // Helper to generate a current announce packet
+    func generateAnnouncePacket() -> BitchatPacket? {
+        let noisePub = noiseService.getStaticPublicKeyData()
+        let signingPub = noiseService.getSigningPublicKeyData()
+
+        let connectedPeerIDs: [Data] = collectionsQueue.sync {
+            peers.values.filter { $0.isConnected }.compactMap { $0.peerID.routingData }
+        }
+
+        let announcement = AnnouncementPacket(
+            nickname: myNickname,
+            noisePublicKey: noisePub,
+            signingPublicKey: signingPub,
+            directNeighbors: connectedPeerIDs
+        )
+
+        guard let payload = announcement.encode() else { return nil }
+
+        let packet = BitchatPacket(
+            type: MessageType.announce.rawValue,
+            senderID: myPeerIDData,
+            recipientID: nil,
+            timestamp: UInt64(Date().timeIntervalSince1970 * 1000),
+            payload: payload,
+            signature: nil,
+            ttl: messageTTL
+        )
+
+        return noiseService.signPacket(packet)
     }
 
     func getCurrentBluetoothState() -> CBManagerState {
@@ -779,23 +890,7 @@ final class BLEService: NSObject {
     
     // MARK: - Packet Broadcasting
     
-    private func broadcastPacket(_ packet: BitchatPacket, transferId: String? = nil) {
-        // Encode once using a small per-type padding policy, then delegate by type
-        let padForBLE = padPolicy(for: packet.type)
-        if packet.type == MessageType.fileTransfer.rawValue {
-            sendFragmentedPacket(packet, pad: padForBLE, maxChunk: nil, directedOnlyPeer: nil, transferId: transferId)
-            return
-        }
-        guard let data = packet.toBinaryData(padding: padForBLE) else {
-            SecureLogger.error("❌ Failed to convert packet to binary data", category: .session)
-            return
-        }
-        if packet.type == MessageType.noiseEncrypted.rawValue {
-            sendEncrypted(packet, data: data, pad: padForBLE)
-            return
-        }
-        sendGenericBroadcast(packet, data: data, pad: padForBLE)
-    }
+    // Moved to _broadcastPacket above
 
     // MARK: - Broadcast helpers (single responsibility)
     private func padPolicy(for type: UInt8) -> Bool {
@@ -2443,26 +2538,26 @@ extension BLEService {
     }
 
     private func registerDirectLink(with peerID: PeerID) {
-        meshTopology.recordDirectLink(between: myPeerIDData, and: routingData(for: peerID))
+        meshTopology?.recordDirectLink(between: myPeerIDData, and: routingData(for: peerID))
     }
 
     private func clearDirectLink(with peerID: PeerID) {
-        meshTopology.removeDirectLink(between: myPeerIDData, and: routingData(for: peerID))
+        meshTopology?.removeDirectLink(between: myPeerIDData, and: routingData(for: peerID))
     }
 
     private func registerRoute(_ route: [Data]?) {
         guard let hops = route, !hops.isEmpty else { return }
-        meshTopology.recordRoute(hops)
+        meshTopology?.recordRoute(hops)
     }
 
     private func computeRoute(to peerID: PeerID) -> [Data]? {
-        meshTopology.computeRoute(from: myPeerIDData, to: routingData(for: peerID))
+        meshTopology?.computeRoute(from: myPeerIDData, to: routingData(for: peerID))
     }
 
     private func applyRouteIfAvailable(_ packet: inout BitchatPacket, to recipient: PeerID) {
         guard let route = computeRoute(to: recipient), route.count >= 2 else { return }
         packet.route = route
-        meshTopology.recordRoute(route)
+        meshTopology?.recordRoute(route)
     }
 
     private func routingPeer(from data: Data) -> PeerID? {
@@ -2528,7 +2623,7 @@ extension BLEService {
         let fingerprint = noiseService.getIdentityFingerprint()
         myPeerID = PeerID(str: fingerprint.prefix(16))
         myPeerIDData = Data(hexString: myPeerID.id) ?? Data()
-        meshTopology.reset()
+        // Do NOT reset shared topology here
     }
 
     private func restartGossipManager() {
@@ -2879,7 +2974,8 @@ extension BLEService {
                 applyRouteIfAvailable(&packet, to: peerID)
 
                 // We're already on messageQueue from the callback
-                broadcastPacket(packet)
+                // Use _broadcastPacket directly to skip re-dedup logic since it's already formed
+                _broadcastPacket(packet)
 
                 // Notify delegate that message was sent
                 notifyUI { [weak self] in

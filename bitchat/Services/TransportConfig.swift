@@ -4,6 +4,7 @@ import Foundation
 /// Keep values aligned with existing behavior when replacing magic numbers.
 enum TransportConfig {
     // BLE / Protocol
+    static let wifiPort: UInt16 = 54321                     // Bonjour TCP port
     static let bleDefaultFragmentSize: Int = 469            // ~512 MTU minus protocol overhead
     static let messageTTLDefault: UInt8 = 7                 // Default TTL for mesh flooding
     static let bleMaxInFlightAssemblies: Int = 128          // Cap concurrent fragment assemblies

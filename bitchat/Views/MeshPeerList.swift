@@ -54,8 +54,8 @@ struct MeshPeerList: View {
                                 .font(.bitchatSystem(size: 10))
                                 .foregroundColor(baseColor)
                         } else if peer.isConnected {
-                            // Mesh-connected peer: radio icon
-                            Image(systemName: "antenna.radiowaves.left.and.right")
+                            // Use statusIcon property which maps to SF Symbols
+                            Image(systemName: peer.statusIcon)
                                 .font(.bitchatSystem(size: 10))
                                 .foregroundColor(baseColor)
                         } else if peer.isReachable {

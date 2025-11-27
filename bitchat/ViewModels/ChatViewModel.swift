@@ -307,6 +307,24 @@ final class ChatViewModel: ObservableObject, BitchatDelegate, CommandContextProv
     @Published var verifiedFingerprints: Set<String> = []  // Set of verified fingerprints
     @Published var showingFingerprintFor: PeerID? = nil  // Currently showing fingerprint sheet for peer
     
+    // Transport Settings
+    @Published var wifiEnabled: Bool = true {
+        didSet {
+            updateTransportState()
+        }
+    }
+    @Published var bluetoothEnabled: Bool = true {
+        didSet {
+            updateTransportState()
+        }
+    }
+
+    private func updateTransportState() {
+        if let hybrid = meshService as? HybridTransport {
+            hybrid.updateTransportState(wifi: wifiEnabled, bluetooth: bluetoothEnabled)
+        }
+    }
+
     // Bluetooth state management
     @Published var showBluetoothAlert = false
     @Published var bluetoothAlertMessage = ""
@@ -403,7 +421,7 @@ final class ChatViewModel: ObservableObject, BitchatDelegate, CommandContextProv
             keychain: keychain,
             idBridge: idBridge,
             identityManager: identityManager,
-            transport: BLEService(keychain: keychain, idBridge: idBridge, identityManager: identityManager)
+            transport: HybridTransport(keychain: keychain, idBridge: idBridge, identityManager: identityManager)
         )
     }
 
